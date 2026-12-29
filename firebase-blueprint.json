@@ -1,0 +1,200 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Registry of verified Indus wallet administrators who can mint treasury funds.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator."
+        },
+        "handle": {
+          "type": "string",
+          "description": "Admin handle (e.g. sanpr11)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was recorded."
+        }
+      },
+      "required": ["userId", "handle", "createdAt"]
+    },
+    "WalletAccount": {
+      "title": "WalletAccount",
+      "description": "Private user multi-currency wallet storing JAX, INR, and USD balances.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "handle": {
+          "type": "string",
+          "description": "Lowercase unique wallet handle without @ prefix."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name shown in wallet header and recipient lookup."
+        },
+        "walletCode": {
+          "type": "string",
+          "description": "Formatted Indus wallet address code (e.g. IND-4F2A-91C3)."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"],
+          "description": "Account privilege role; admin is restricted to sanpr11 verified admins."
+        },
+        "balanceJax": {
+          "type": "number",
+          "description": "Current JAX cryptocurrency balance."
+        },
+        "balanceInr": {
+          "type": "number",
+          "description": "Current INR rupee balance."
+        },
+        "balanceUsd": {
+          "type": "number",
+          "description": "Current USD dollar balance."
+        },
+        "lastTxId": {
+          "type": "string",
+          "description": "Optional ID of the latest transaction modifying balances for atomic verification."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of wallet creation (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": ["userId", "handle", "displayName", "walletCode", "role", "balanceJax", "balanceInr", "balanceUsd", "createdAt", "updatedAt"]
+    },
+    "HandleEntry": {
+      "title": "HandleEntry",
+      "description": "Public non-PII lookup record mapping an @handle to a wallet recipient UID.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the wallet owner."
+        },
+        "handle": {
+          "type": "string",
+          "description": "Lowercase wallet handle matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Public recipient display name."
+        },
+        "walletCode": {
+          "type": "string",
+          "description": "Indus wallet address code."
+        },
+        "verifiedAdmin": {
+          "type": "boolean",
+          "description": "Whether this handle belongs to a verified treasury admin."
+        },
+        "directoryVisible": {
+          "type": "boolean",
+          "description": "Allows recipient picker queries to discover this non-PII handle."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest handle update."
+        }
+      },
+      "required": ["userId", "handle", "displayName", "walletCode", "verifiedAdmin", "directoryVisible", "updatedAt"]
+    },
+    "WalletTransaction": {
+      "title": "WalletTransaction",
+      "description": "Immutable double-entry ledger record for transfers, swaps, and admin mints.",
+      "type": "object",
+      "properties": {
+        "senderId": {
+          "type": "string",
+          "description": "UID of sender or minting admin."
+        },
+        "senderHandle": {
+          "type": "string",
+          "description": "Handle of sender."
+        },
+        "recipientId": {
+          "type": "string",
+          "description": "UID of recipient."
+        },
+        "recipientHandle": {
+          "type": "string",
+          "description": "Handle of recipient."
+        },
+        "participantUids": {
+          "type": "array",
+          "description": "Bounded list (1-2) of sender and recipient UIDs for scoped history queries."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["TRANSFER", "ADMIN_MINT", "SWAP"],
+          "description": "Transaction category."
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["JAX", "INR", "USD"],
+          "description": "Primary/source currency."
+        },
+        "amount": {
+          "type": "number",
+          "description": "Positive amount of primary/source currency."
+        },
+        "toCurrency": {
+          "type": "string",
+          "enum": ["JAX", "INR", "USD"],
+          "description": "Destination currency (required for SWAP only)."
+        },
+        "toAmount": {
+          "type": "number",
+          "description": "Destination credited amount (required for SWAP only)."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional transaction memo (max 140 chars)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["COMPLETED"],
+          "description": "Terminal transaction status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when transaction was committed."
+        }
+      },
+      "required": ["senderId", "senderHandle", "recipientId", "recipientHandle", "participantUids", "type", "currency", "amount", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Verified treasury admin registry."
+    },
+    "/wallets/{userId}": {
+      "schema": { "$ref": "#/entities/WalletAccount" },
+      "description": "Private user multi-currency wallets with balances isolated to owner and admin."
+    },
+    "/handles/{handle}": {
+      "schema": { "$ref": "#/entities/HandleEntry" },
+      "description": "Non-PII recipient lookup directory keyed by lowercase handle."
+    },
+    "/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/WalletTransaction" },
+      "description": "Immutable double-entry transaction ledger."
+    }
+  }
+}

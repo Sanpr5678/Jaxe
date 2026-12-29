@@ -1,0 +1,335 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HELPERS ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidHandle(h) {
+      return h is string && h.size() >= 3 && h.size() <= 24 && h.matches('^[a-z0-9_]+$');
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email_verified == true &&
+             'email' in request.auth.token &&
+             request.auth.token.email == 'ytr66202@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+             (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isCurrency(c) {
+      return c in ['JAX', 'INR', 'USD'];
+    }
+
+    function isNonNegNumber(v) {
+      return (v is int || v is float) && v >= 0 && v <= 1000000000000;
+    }
+
+    function isPosNumber(v) {
+      return (v is int || v is float) && v > 0 && v <= 1000000000000;
+    }
+
+    function absDiff(a, b) {
+      return a >= b ? (a - b) : (b - a);
+    }
+
+    function rateInInr(c) {
+      return c == 'USD' ? 83.0 : (c == 'JAX' ? 10.0 : 1.0);
+    }
+
+    function balanceField(c) {
+      return c == 'JAX' ? 'balanceJax' : (c == 'INR' ? 'balanceInr' : 'balanceUsd');
+    }
+
+    function matchesSingleCurrencyDelta(before, after, curr, delta) {
+      return (curr == 'JAX' &&
+              absDiff((after.balanceJax - before.balanceJax), delta) < 0.001 &&
+              after.balanceInr == before.balanceInr &&
+              after.balanceUsd == before.balanceUsd) ||
+             (curr == 'INR' &&
+              absDiff((after.balanceInr - before.balanceInr), delta) < 0.001 &&
+              after.balanceJax == before.balanceJax &&
+              after.balanceUsd == before.balanceUsd) ||
+             (curr == 'USD' &&
+              absDiff((after.balanceUsd - before.balanceUsd), delta) < 0.001 &&
+              after.balanceJax == before.balanceJax &&
+              after.balanceInr == before.balanceInr);
+    }
+
+    function getBalance(data, curr) {
+      return curr == 'JAX' ? data.balanceJax : (curr == 'INR' ? data.balanceInr : data.balanceUsd);
+    }
+
+    function matchesSwapDelta(before, after, fromCurr, fromAmt, toCurr, toAmt) {
+      let expectedTo = (fromAmt * rateInInr(fromCurr)) / rateInInr(toCurr);
+      let tol = (expectedTo * 0.015) > 0.02 ? (expectedTo * 0.015) : 0.02;
+      let untouchedCurr = (fromCurr != 'JAX' && toCurr != 'JAX') ? 'JAX'
+                          : ((fromCurr != 'INR' && toCurr != 'INR') ? 'INR' : 'USD');
+      return fromCurr != toCurr &&
+             absDiff(toAmt, expectedTo) <= tol &&
+             absDiff((getBalance(before, fromCurr) - getBalance(after, fromCurr)), fromAmt) < 0.001 &&
+             absDiff((getBalance(after, toCurr) - getBalance(before, toCurr)), toAmt) < 0.001 &&
+             getBalance(after, untouchedCurr) == getBalance(before, untouchedCurr);
+    }
+
+    // --- VALIDATION BLUEPRINTS ---
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['userId', 'handle', 'createdAt']) &&
+             data.keys().hasOnly(['userId', 'handle', 'createdAt']) &&
+             isValidId(data.userId) &&
+             isValidHandle(data.handle) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidWallet(data) {
+      return data.userId is string && isValidId(data.userId) &&
+             data.handle is string && isValidHandle(data.handle) &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50 &&
+             data.walletCode is string && data.walletCode.size() >= 8 && data.walletCode.size() <= 24 &&
+             data.role in ['user', 'admin'] &&
+             isNonNegNumber(data.balanceJax) &&
+             isNonNegNumber(data.balanceInr) &&
+             isNonNegNumber(data.balanceUsd) &&
+             (!('lastTxId' in data) || (data.lastTxId is string && isValidId(data.lastTxId))) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidHandleEntry(data) {
+      return data.userId is string && isValidId(data.userId) &&
+             data.handle is string && isValidHandle(data.handle) &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50 &&
+             data.walletCode is string && data.walletCode.size() >= 8 && data.walletCode.size() <= 24 &&
+             data.verifiedAdmin is bool &&
+             data.directoryVisible is bool &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll(['senderId', 'senderHandle', 'recipientId', 'recipientHandle', 'participantUids', 'type', 'currency', 'amount', 'status', 'createdAt']) &&
+             data.keys().hasOnly(['senderId', 'senderHandle', 'recipientId', 'recipientHandle', 'participantUids', 'type', 'currency', 'amount', 'toCurrency', 'toAmount', 'note', 'status', 'createdAt']) &&
+             isValidId(data.senderId) &&
+             isValidHandle(data.senderHandle) &&
+             isValidId(data.recipientId) &&
+             isValidHandle(data.recipientHandle) &&
+             data.participantUids is list && data.participantUids.size() >= 1 && data.participantUids.size() <= 2 &&
+             data.participantUids[0] is string &&
+             data.type in ['TRANSFER', 'ADMIN_MINT', 'SWAP'] &&
+             isCurrency(data.currency) &&
+             isPosNumber(data.amount) &&
+             (!('toCurrency' in data) || isCurrency(data.toCurrency)) &&
+             (!('toAmount' in data) || isPosNumber(data.toAmount)) &&
+             (!('note' in data) || (data.note is string && data.note.size() <= 140)) &&
+             data.status == 'COMPLETED' &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    // --- /admins/{adminUid} ---
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(adminUid) && isBootstrappedAdmin() && isValidAdminRecord(incoming()) && incoming().userId == adminUid;
+      allow delete: if isValidId(adminUid) && isBootstrappedAdmin();
+    }
+
+    function isValidTransferDebit(userId, before, after) {
+      let txId = after.lastTxId;
+      let tx = getAfter(/databases/$(database)/documents/transactions/$(txId)).data;
+      return !exists(/databases/$(database)/documents/transactions/$(txId)) &&
+             tx.type == 'TRANSFER' &&
+             tx.senderId == userId &&
+             tx.recipientId != userId &&
+             matchesSingleCurrencyDelta(before, after, tx.currency, -tx.amount);
+    }
+
+    function isValidTransferCredit(recipientUid, before, after) {
+      let txId = after.lastTxId;
+      let tx = getAfter(/databases/$(database)/documents/transactions/$(txId)).data;
+      let sBefore = get(/databases/$(database)/documents/wallets/$(request.auth.uid)).data;
+      let sAfter = getAfter(/databases/$(database)/documents/wallets/$(request.auth.uid)).data;
+      return !exists(/databases/$(database)/documents/transactions/$(txId)) &&
+             tx.type == 'TRANSFER' &&
+             tx.senderId == request.auth.uid &&
+             tx.recipientId == recipientUid &&
+             sAfter.lastTxId == txId &&
+             matchesSingleCurrencyDelta(before, after, tx.currency, tx.amount) &&
+             matchesSingleCurrencyDelta(sBefore, sAfter, tx.currency, -tx.amount);
+    }
+
+    function isValidSelfSwap(userId, before, after) {
+      let txId = after.lastTxId;
+      let tx = getAfter(/databases/$(database)/documents/transactions/$(txId)).data;
+      return !exists(/databases/$(database)/documents/transactions/$(txId)) &&
+             tx.type == 'SWAP' &&
+             tx.senderId == userId &&
+             tx.recipientId == userId &&
+             matchesSwapDelta(before, after, tx.currency, tx.amount, tx.toCurrency, tx.toAmount);
+    }
+
+    // --- /wallets/{userId} ---
+    match /wallets/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(userId) &&
+                       isOwner(userId) &&
+                       incoming().keys().hasAll(['userId', 'handle', 'displayName', 'walletCode', 'role', 'balanceJax', 'balanceInr', 'balanceUsd', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'handle', 'displayName', 'walletCode', 'role', 'balanceJax', 'balanceInr', 'balanceUsd', 'lastTxId', 'createdAt', 'updatedAt']) &&
+                       isValidWallet(incoming()) &&
+                       incoming().userId == userId &&
+                       (
+                         (
+                           incoming().role == 'user' &&
+                           incoming().handle != 'sanpr11' &&
+                           incoming().balanceJax == 0 &&
+                           incoming().balanceInr == 0 &&
+                           incoming().balanceUsd == 0
+                         ) ||
+                         isAdmin()
+                       );
+
+      allow update: if isValidId(userId) &&
+                       isSignedIn() &&
+                       isValidWallet(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action 1: Owner profile metadata edit (cannot touch balances or role)
+                         (
+                           isOwner(userId) &&
+                           incoming().role == existing().role &&
+                           (incoming().handle == existing().handle || incoming().handle != 'sanpr11') &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'updatedAt'])
+                         ) ||
+                         // Action 2: Owner atomic transfer debit (must accompany new TRANSFER tx)
+                         (
+                           isOwner(userId) &&
+                           'lastTxId' in incoming() &&
+                           incoming().lastTxId != existing().get('lastTxId', '') &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['balanceJax', 'balanceInr', 'balanceUsd', 'lastTxId', 'updatedAt']) &&
+                           (
+                             isValidTransferDebit(userId, existing(), incoming()) ||
+                             isValidSelfSwap(userId, existing(), incoming())
+                           )
+                         ) ||
+                         // Action 3: Sender atomic transfer credit to recipient
+                         (
+                           !isOwner(userId) &&
+                           'lastTxId' in incoming() &&
+                           incoming().lastTxId != existing().get('lastTxId', '') &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['balanceJax', 'balanceInr', 'balanceUsd', 'lastTxId', 'updatedAt']) &&
+                           isValidTransferCredit(userId, existing(), incoming())
+                         ) ||
+                         // Action 4: Verified admin mint or management update
+                         (
+                           isAdmin() &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['balanceJax', 'balanceInr', 'balanceUsd', 'lastTxId', 'role', 'handle', 'displayName', 'updatedAt'])
+                         )
+                       );
+
+      allow delete: if false;
+    }
+
+    // --- /handles/{handle} ---
+    match /handles/{handle} {
+      allow get: if isValidHandle(handle) && isSignedIn();
+      allow list: if isSignedIn() && (isAdmin() || resource.data.directoryVisible == true);
+
+      allow create: if isValidHandle(handle) &&
+                       isSignedIn() &&
+                       incoming().keys().hasAll(['userId', 'handle', 'displayName', 'walletCode', 'verifiedAdmin', 'directoryVisible', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'handle', 'displayName', 'walletCode', 'verifiedAdmin', 'directoryVisible', 'updatedAt']) &&
+                       isValidHandleEntry(incoming()) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().handle == handle &&
+                       (
+                         isAdmin() ||
+                         (incoming().verifiedAdmin == false && handle != 'sanpr11')
+                       );
+
+      allow update: if isValidHandle(handle) &&
+                       isSignedIn() &&
+                       isValidHandleEntry(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().handle == existing().handle &&
+                       (
+                         (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'walletCode', 'verifiedAdmin', 'directoryVisible', 'updatedAt'])) ||
+                         (isOwner(existing().userId) && incoming().verifiedAdmin == existing().verifiedAdmin && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'walletCode', 'directoryVisible', 'updatedAt']))
+                       );
+
+      allow delete: if isValidHandle(handle) && (isOwner(existing().userId) || isAdmin());
+    }
+
+    // --- /transactions/{txId} ---
+    match /transactions/{txId} {
+      allow get: if isValidId(txId) && isSignedIn() && (request.auth.uid in existing().participantUids || isAdmin());
+      allow list: if isSignedIn() && (request.auth.uid in resource.data.participantUids || isAdmin());
+
+      allow create: if isValidId(txId) &&
+                       isSignedIn() &&
+                       isValidTransaction(incoming()) &&
+                       incoming().senderId == request.auth.uid &&
+                       incoming().senderId in incoming().participantUids &&
+                       incoming().recipientId in incoming().participantUids &&
+                       (
+                         // Free currency mint strictly reserved for verified admins
+                         (
+                           incoming().type == 'ADMIN_MINT' &&
+                           isAdmin() &&
+                           !('toCurrency' in incoming()) &&
+                           !('toAmount' in incoming())
+                         ) ||
+                         // P2P transfer verified against atomic wallet update
+                         (
+                           incoming().type == 'TRANSFER' &&
+                           incoming().senderId != incoming().recipientId &&
+                           !('toCurrency' in incoming()) &&
+                           !('toAmount' in incoming()) &&
+                           getAfter(/databases/$(database)/documents/wallets/$(incoming().senderId)).data.lastTxId == txId &&
+                           getAfter(/databases/$(database)/documents/wallets/$(incoming().recipientId)).data.lastTxId == txId
+                         ) ||
+                         // Self currency swap
+                         (
+                           incoming().type == 'SWAP' &&
+                           incoming().senderId == incoming().recipientId &&
+                           ('toCurrency' in incoming()) &&
+                           ('toAmount' in incoming()) &&
+                           incoming().toCurrency != incoming().currency &&
+                           getAfter(/databases/$(database)/documents/wallets/$(incoming().senderId)).data.lastTxId == txId
+                         )
+                       );
+
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}
